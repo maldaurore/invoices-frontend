@@ -65,6 +65,10 @@ const PRODUCTOS = [
 function App() {
   const [ messages, setMessages ] = useState<Message[]>([]);
   const [ isLoading, setIsLoading ] = useState<boolean>(false);
+  const [ isRecording, setIsRecording ] = useState<boolean>(false);
+  const [ isTranscribing, setIsTranscribing ] = useState<boolean>(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioStreamRef = useRef<MediaStream | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const backendUrl = import.meta.env.VITE_BACKEND_URL;
@@ -78,8 +82,6 @@ function App() {
       })),
       { role: 'user', content: message },
     ];
-
-    console.log('Historial de chat:', chatHistory);
 
     const newMessage: Message = {
       _id: Date.now().toString() + '_user',
@@ -96,6 +98,7 @@ function App() {
       timestamp: Date.now() + 1000
     }
 
+    setIsLoading(true);
     setMessages(prev => [...prev, newMessage, aiResponse]);
 
     const response = await fetch(`${backendUrl}/send-message`, {
@@ -106,99 +109,95 @@ function App() {
       body: JSON.stringify({ chatHistory })
     });
 
+
+    if(!response.ok) {
+      console.error(`Error en la respuesta de la API: ${response.status}`);
+      setMessages(prev => prev.map(m => {
+        if (m._id === aiResponse._id) {
+          return { ...m, text: 'Error al obtener respuesta del agente.', isError: true };
+        }
+        return m;
+      }));
+      setIsLoading(false);
+      return;
+    }
+
     const data = await response.json();
-    console.log('Respuesta de la API:', data);
-    console.log(messages);
-    console.log(aiId);
 
     setMessages(prev =>
       prev.map(m => (m._id === aiResponse._id ? 
         { ...m, text: data.message, isFile: data.archivo_generado, fileName: data.nombre_archivo } : m))
     );
+    setIsLoading(false);
   };
 
-  const recordAndSend = async () => {
-    console.log('Iniciando grabación');
+  const recordAndTranscribe = async () => {
+    if (!isRecording) {
+      // Iniciar grabación
+      if (!navigator.mediaDevices || !window.MediaRecorder) {
+        alert('Tu navegador no soporta la API de grabación de audio.');
+        return;
+      }
+      try {
+        setIsRecording(true);
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioStreamRef.current = stream;
+        const mediaRecorder = new MediaRecorder(stream);
+        mediaRecorderRef.current = mediaRecorder;
+        const audioChunks: Blob[] = [];
 
-    // Verifica si el navegador soporta las APIs necesarias
-    if (!navigator.mediaDevices || !window.MediaRecorder) {
-      console.log('Tu navegador no soporta la API de grabación de audio.');
-      console.log('Dejando de grabar');
-      return;
-    }
+        mediaRecorder.ondataavailable = (event) => {
+          audioChunks.push(event.data);
+        };
 
-    try {
-      // Pide permiso para usar el micrófono
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mediaRecorder = new MediaRecorder(stream);
-      const audioChunks: Blob[] = [];
-
-      mediaRecorder.ondataavailable = (event) => {
-        audioChunks.push(event.data);
-      };
-
-      mediaRecorder.onstop = async () => {
-        console.log('Dejando de grabar');
-        const audioBlob = new Blob(audioChunks, { type: 'audio/webm', });
-
-        /*
-        const audioUrl = URL.createObjectURL(audioBlob);
-        const audio = new Audio(audioUrl);
-        audio.play();
-        console.log('Reproduciendo audio...');
-        */
-
-        // Crea un objeto FormData para enviar el archivo
-        const formData = new FormData();
-        formData.append('file', audioBlob, 'audio.mp4');
-
-        try {
-          // Envía el audio a la API
-          console.log('Enviando audio a la API...');
-          const response = await fetch('http://localhost:5000/transcribe', {
-            method: 'POST',
-            body: formData,
-          });
-
-          if (!response.ok) {
-            console.error(`Error en la respuesta de la API: ${response.status}`);
+        mediaRecorder.onstop = async () => {
+          setIsRecording(false);
+          const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+          const formData = new FormData();
+          formData.append('file', audioBlob, 'audio.mp4');
+          try {
+            setIsTranscribing(true);
+            const response = await fetch('http://localhost:5000/transcribe', {
+              method: 'POST',
+              body: formData,
+            });
+            if (!response.ok) {
+              console.error(`Error en la respuesta de la API: ${response}`);
+            }
+            const result = await response.json();
+            handleSendMessage(result.text);
+          } catch (apiError) {
+            setIsRecording(false);
+            console.error('Error al enviar el audio:', apiError);
+          } finally {
+            setIsTranscribing(false);
           }
+          // Detiene las pistas del stream para liberar el micrófono
+          if (audioStreamRef.current) {
+            audioStreamRef.current.getTracks().forEach(track => track.stop());
+            audioStreamRef.current = null;
+          }
+        };
 
-          const result = await response.json();
-          // Loguea el resultado y actualiza el estado
-          console.log('Transcripción recibida:', result.text);
-          handleSendMessage(result.text);
-        } catch (apiError) {
-          console.error('Error al enviar el audio:', apiError);
-        }
-
-        // Detiene las pistas del stream para liberar el micrófono
-        stream.getTracks().forEach(track => track.stop());
-      };
-
-      // Inicia la grabación
-      mediaRecorder.start();
-
-      // Detiene la grabación después de 5 segundos
-      setTimeout(() => {
-        if (mediaRecorder.state === 'recording') {
-          mediaRecorder.stop();
-        }
-      }, 5000);
-
-    } catch (err) {
-      console.error('Error al acceder al micrófono:', err);
-      //setError('No se pudo acceder al micrófono. Por favor, revisa los permisos.');
-      //setIsRecording(false);
+        mediaRecorder.start();
+      } catch (err) {
+        setIsRecording(false);
+        console.error('Error al acceder al micrófono:', err);
+      }
+    } else {
+      // Detener grabación
+      console.log('Deteniendo grabación');
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.stop();
+      }
     }
   };
-
 
   return (
     <div className='h-screen flex flex-col bg-light' >
       <div className='pointer-events-none absolute inset-0 bg-gradient-to-br from-[#F48FB1]/30 via-transparent to-transparent' />
       <div
-        className='pointer-events-none absolute inset-0 opacity-25'
+        className='pointer-events-none absolute inset-0 opacity-25 z-10'
         style={{
           backgroundImage: 'radial-gradient(currentColor 0.8px, transparent 0.8px)',
           backgroundSize: '18px 18px',
@@ -208,7 +207,7 @@ function App() {
 
       <header className="
         bg-gradient-to-r from-primary via-[#C2185B] to-secondary 
-        shadow-[0_2px_10px_rgba(0,0,0,.15)] border-b border-white/15
+        shadow-[0_2px_10px_rgba(0,0,0,.15)] border-b border-white/15 z-50
         "
       >
         <div className="mx-auto max-w-6xl px-4 py-3" >
@@ -224,7 +223,7 @@ function App() {
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto px-4">
+      <div className="flex-1 overflow-y-auto px-4 z-50">
         {messages.length == 0 ? (
           <main className="relative overflow-hidden">
 
@@ -235,7 +234,7 @@ function App() {
               </p>
             </div>            
 
-            <div className='flex flex-row justify-center gap-2 pb-10' >
+            <div className='flex flex-col md:flex-row justify-center gap-2 pb-10' >
               <div className='rounded-2xl bg-white shadow-[0_10px_25px_rgba(0,0,0,.06)] border border-zinc-200 relative overflow-hidden' >
                 <span className='absolute left-0 top-0 h-full w-1.5 bg-gradient-to-b from-primary to-secondary rounded-l-2xl' />
                 <div className='p-5' >
@@ -311,7 +310,15 @@ function App() {
           </div>
         )}
 
-        <Input onSend={handleSendMessage} onRecord={recordAndSend} />
+        <div className='mt-2 p-4 border-t border-gray-200 flex flex-col justify-center' >
+          <Input
+            onSend={handleSendMessage} 
+            onRecord={recordAndTranscribe}
+            isRecording={isRecording}
+            isTranscribing={isTranscribing}
+          />
+        </div>
+        
         
       </div>
 

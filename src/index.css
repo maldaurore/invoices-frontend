@@ -9,3 +9,12 @@
   --color-t-primary: #212121;
   --color-t-secondary: #616161;
 }
+
+@keyframes micPulse {
+  0% { color: currentColor; }
+  50% { color: #e53935; }
+  100% { color: currentColor; }
+}
+.mic-animating {
+  animation: micPulse 1s infinite;
+}
